@@ -26,11 +26,12 @@ static int16_t* g_w_geo        = NULL; // [512]
 static int16_t* g_w_tac        = NULL; // [512]
 static int16_t* g_chan_w       = NULL; // [8 * 8]
 static int32_t* g_chan_b       = NULL; // [8]
-static int8_t*  g_fc1_w        = NULL; // [32 * 2048]
-static int32_t* g_fc1_b        = NULL; // [32]
-static int16_t* g_fc2_w        = NULL; // [8 * 32 * 32]
+static int8_t*  g_fc1_w        = NULL; // [64 * 2048]
+static int32_t* g_fc1_b        = NULL; // [64]
+static int16_t* g_fc2_w        = NULL; // [8 * 32 * 64]
 static int32_t* g_fc2_b        = NULL; // [8 * 32]
 static int16_t* g_fc3_w        = NULL; // [8 * 32]
+static int16_t* g_fc_skip_w    = NULL; // [8 * 64] (Skip Connection direta da a1)
 static int32_t* g_fc3_b        = NULL; // [8]
 
 static int16_t g_chan_w_p01[16] __attribute__((aligned(32)));
@@ -53,6 +54,7 @@ static size_t shra_expected_bytes(void) {
          + (size_t)SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * SHRA_FC1_DIM * sizeof(int16_t)
          + (size_t)SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * sizeof(int32_t)
          + (size_t)SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * sizeof(int16_t)
+         + (size_t)SHRA_PHASE_BUCKETS * SHRA_FC1_DIM * sizeof(int16_t)
          + (size_t)SHRA_PHASE_BUCKETS * sizeof(int32_t);
 }
 
@@ -73,11 +75,12 @@ static bool allocate_shra_buffers(void) {
     g_fc2_w        = (int16_t*)_mm_malloc(SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * SHRA_FC1_DIM * sizeof(int16_t), 32);
     g_fc2_b        = (int32_t*)_mm_malloc(SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * sizeof(int32_t), 32);
     g_fc3_w        = (int16_t*)_mm_malloc(SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * sizeof(int16_t), 32);
+    g_fc_skip_w    = (int16_t*)_mm_malloc(SHRA_PHASE_BUCKETS * SHRA_FC1_DIM * sizeof(int16_t), 32);
     g_fc3_b        = (int32_t*)_mm_malloc(SHRA_PHASE_BUCKETS * sizeof(int32_t), 32);
 
     return g_w_spatial && g_b_spatial && g_psqt && g_w_line_ortho && g_w_line_diag &&
            g_w_geo && g_w_tac && g_chan_w && g_chan_b && g_fc1_w && g_fc1_b &&
-           g_fc2_w && g_fc2_b && g_fc3_w && g_fc3_b;
+           g_fc2_w && g_fc2_b && g_fc3_w && g_fc_skip_w && g_fc3_b;
 }
 
 static bool init_shra_from_memory(const uint8_t* data, size_t size) {
@@ -107,6 +110,7 @@ static bool init_shra_from_memory(const uint8_t* data, size_t size) {
     LOAD_PART(g_fc2_w,        SHRA_PHASE_BUCKETS * SHRA_FC2_DIM * SHRA_FC1_DIM, int16_t);
     LOAD_PART(g_fc2_b,        SHRA_PHASE_BUCKETS * SHRA_FC2_DIM, int32_t);
     LOAD_PART(g_fc3_w,        SHRA_PHASE_BUCKETS * SHRA_FC2_DIM, int16_t);
+    LOAD_PART(g_fc_skip_w,    SHRA_PHASE_BUCKETS * SHRA_FC1_DIM, int16_t);
     LOAD_PART(g_fc3_b,        SHRA_PHASE_BUCKETS, int32_t);
 
     #undef LOAD_PART
@@ -405,6 +409,7 @@ static void eval_perspective_avx2(const Board* board, int side, const int16_t* a
 
     #define LOAD256(ptr) _mm256_loadu_si256((const __m256i*)(ptr))
 
+    // SHRA v6: 16 deslocamentos (anel 3x3 + 8 de cavalo; o2 e d2 removidos)
     for (int r = 0; r < 8; ++r) {
         int pr = r + 2;
         __m256i rsum2 = _mm256_inserti128_si256(_mm256_castsi128_si256(rank_sum[r]), rank_sum[r], 1);
@@ -416,15 +421,9 @@ static void eval_perspective_avx2(const Board* board, int side, const int16_t* a
             __m256i o1 = _mm256_add_epi16(
                 _mm256_add_epi16(LOAD256(&h0_pad[pr + 1][pf]), LOAD256(&h0_pad[pr - 1][pf])),
                 _mm256_add_epi16(LOAD256(&h0_pad[pr][pf + 1]), LOAD256(&h0_pad[pr][pf - 1])));
-            __m256i o2 = _mm256_add_epi16(
-                _mm256_add_epi16(LOAD256(&h0_pad[pr + 2][pf]), LOAD256(&h0_pad[pr - 2][pf])),
-                _mm256_add_epi16(LOAD256(&h0_pad[pr][pf + 2]), LOAD256(&h0_pad[pr][pf - 2])));
 
             __m256i dfwd = _mm256_add_epi16(LOAD256(&h0_pad[pr - 1][pf - 1]), LOAD256(&h0_pad[pr - 1][pf + 1]));
             __m256i dbwd = _mm256_add_epi16(LOAD256(&h0_pad[pr + 1][pf - 1]), LOAD256(&h0_pad[pr + 1][pf + 1]));
-            __m256i d2 = _mm256_add_epi16(
-                _mm256_add_epi16(LOAD256(&h0_pad[pr + 2][pf + 2]), LOAD256(&h0_pad[pr + 2][pf - 2])),
-                _mm256_add_epi16(LOAD256(&h0_pad[pr - 2][pf + 2]), LOAD256(&h0_pad[pr - 2][pf - 2])));
 
             __m256i kn1 = _mm256_add_epi16(
                 _mm256_add_epi16(LOAD256(&h0_pad[pr + 2][pf + 1]), LOAD256(&h0_pad[pr + 2][pf - 1])),
@@ -435,7 +434,7 @@ static void eval_perspective_avx2(const Board* board, int side, const int16_t* a
 
             __m256i sum_w2 = _mm256_mullo_epi16(_mm256_add_epi16(o1, dbwd), v256_two);
             __m256i sum_w6 = _mm256_mullo_epi16(dfwd, v256_six);
-            __m256i sum_w1 = _mm256_add_epi16(o2, _mm256_add_epi16(d2, _mm256_add_epi16(kn1, kn2)));
+            __m256i sum_w1 = _mm256_add_epi16(kn1, kn2);
             __m256i local_ray = _mm256_srai_epi16(_mm256_add_epi16(sum_w1, _mm256_add_epi16(sum_w2, sum_w6)), 3);
 
             __m256i vh2 = _mm256_slli_epi16(vh0, 1);
@@ -483,7 +482,9 @@ static void eval_perspective_avx2(const Board* board, int side, const int16_t* a
             __m256i ts1 = _mm256_add_epi16(LOAD256(&hgeo_pad[pr - 1][pf - 1]), LOAD256(&hgeo_pad[pr - 1][pf + 1]));
             __m256i ts2 = _mm256_add_epi16(LOAD256(&hgeo_pad[pr - 2][pf - 1]), LOAD256(&hgeo_pad[pr - 2][pf + 1]));
             __m256i tac_shift = _mm256_srai_epi16(_mm256_add_epi16(ts1, ts2), 2);
-            __m256i tac_2d = screlu_qa128_256(_mm256_srai_epi16(_mm256_mullo_epi16(hg, tac_shift), 7));
+
+            // SHRA v6: tac_2d = (2 * hg * tac_shift) / 128 = (hg * tac_shift) >> 6 (sem screlu interno duplo)
+            __m256i tac_2d = _mm256_srai_epi16(_mm256_mullo_epi16(hg, tac_shift), 6);
 
             __m256i sum0 = v256_cb;
             sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_permutevar8x32_epi32(hg, idx0), vw_p01));
@@ -515,6 +516,116 @@ static void eval_perspective_avx2(const Board* board, int side, const int16_t* a
     #undef LOAD256
 }
 
+static inline int center_manhattan_dist(int sq) {
+    int f = sq & 7;
+    int r = sq >> 3;
+    int fd = (f < 4) ? (3 - f) : (f - 4);
+    int rd = (r < 4) ? (3 - r) : (r - 4);
+    return fd + rd;
+}
+
+static inline int king_manhattan_dist(int sq1, int sq2) {
+    return abs((sq1 & 7) - (sq2 & 7)) + abs((sq1 >> 3) - (sq2 >> 3));
+}
+
+static int adjust_endgame_and_hmc(const Board* board, int cp) {
+    const U64 light_squares = 0x55AA55AA55AA55AAULL;
+    int w_cnt = count_bits(board->occupied[WHITE]);
+    int b_cnt = count_bits(board->occupied[BLACK]);
+    int total_pieces = w_cnt + b_cnt;
+    bool no_pawns = (board->pieces[W_PAWN] | board->pieces[B_PAWN]) == 0ULL;
+
+    // empates obvieis por insuficiencia material
+    if (no_pawns && (board->pieces[W_ROOK] | board->pieces[B_ROOK] |
+                     board->pieces[W_QUEEN] | board->pieces[B_QUEEN]) == 0ULL) {
+        if (total_pieces <= 3) return 0;
+        if (total_pieces == 4 &&
+            count_bits(board->pieces[W_BISHOP]) == 1 &&
+            count_bits(board->pieces[B_BISHOP]) == 1) {
+            bool w_light = (board->pieces[W_BISHOP] & light_squares) != 0ULL;
+            bool b_light = (board->pieces[B_BISHOP] & light_squares) != 0ULL;
+            if (w_light == b_light) return 0;
+        }
+    }
+
+    // mopup quando o lado perdedor tem apenas o rei
+    if (w_cnt == 1 || b_cnt == 1) {
+        int winner = (b_cnt == 1) ? WHITE : BLACK;
+        int loser  = 1 - winner;
+        int off    = (winner == WHITE) ? 0 : 6;
+
+        int q_cnt = count_bits(board->pieces[off + QUEEN - 1]);
+        int r_cnt = count_bits(board->pieces[off + ROOK - 1]);
+        int b_cnt_w = count_bits(board->pieces[off + BISHOP - 1]);
+        int n_cnt_w = count_bits(board->pieces[off + KNIGHT - 1]);
+        int p_cnt_w = count_bits(board->pieces[off + PAWN - 1]);
+
+        bool has_mating_pieces = (q_cnt > 0) || (r_cnt > 0) ||
+                                 (b_cnt_w >= 2) || (b_cnt_w >= 1 && n_cnt_w >= 1);
+
+        if (has_mating_pieces) {
+            int w_ksq = board->king_sq[winner];
+            int l_ksq = board->king_sq[loser];
+            int cmd   = center_manhattan_dist(l_ksq);
+            int md    = king_manhattan_dist(w_ksq, l_ksq);
+
+            int mat = q_cnt * 975 + r_cnt * 500 + b_cnt_w * 330 + n_cnt_w * 320 + p_cnt_w * 100;
+            int mopup;
+
+            if (q_cnt == 0 && r_cnt == 0 && p_cnt_w == 0 && b_cnt_w == 1 && n_cnt_w == 1) {
+                bool bishop_light = (board->pieces[off + BISHOP - 1] & light_squares) != 0ULL;
+                int lf = l_ksq & 7;
+                int lr = l_ksq >> 3;
+                int d1 = bishop_light ? (abs(lf - 0) + abs(lr - 7)) : (abs(lf - 0) + abs(lr - 0));
+                int d2 = bishop_light ? (abs(lf - 7) + abs(lr - 0)) : (abs(lf - 7) + abs(lr - 7));
+                int corner_d = (d1 < d2) ? d1 : d2;
+                mopup = 20 * cmd + 14 * (14 - md) + 30 * (7 - corner_d);
+            } else {
+                mopup = 25 * cmd + 16 * (14 - md);
+            }
+
+            int nn_for_winner = (board->turn == winner) ? cp : -cp;
+            int nn_nudge = nn_for_winner / 16;
+            if (nn_nudge < 0) nn_nudge = 0;
+            if (nn_nudge > 100) nn_nudge = 100;
+
+            int win_score = mat + mopup + nn_nudge;
+            cp = (board->turn == winner) ? win_score : -win_score;
+        }
+    } else if (no_pawns && total_pieces <= 5) {
+        int w_mat = count_bits(board->pieces[W_QUEEN])  * 975
+                  + count_bits(board->pieces[W_ROOK])   * 500
+                  + count_bits(board->pieces[W_BISHOP]) * 330
+                  + count_bits(board->pieces[W_KNIGHT]) * 320;
+        int b_mat = count_bits(board->pieces[B_QUEEN])  * 975
+                  + count_bits(board->pieces[B_ROOK])   * 500
+                  + count_bits(board->pieces[B_BISHOP]) * 330
+                  + count_bits(board->pieces[B_KNIGHT]) * 320;
+        int mat_diff = w_mat - b_mat;
+        int cp_white = (board->turn == WHITE) ? cp : -cp;
+
+        if (abs(mat_diff) >= 400 && ((mat_diff > 0 && cp_white >= 180) || (mat_diff < 0 && cp_white <= -180))) {
+            int winner = (mat_diff > 0) ? WHITE : BLACK;
+            int loser  = 1 - winner;
+            int cmd = center_manhattan_dist(board->king_sq[loser]);
+            int md  = king_manhattan_dist(board->king_sq[winner], board->king_sq[loser]);
+            int bonus = 12 * cmd + 8 * (14 - md);
+            cp += (board->turn == winner) ? bonus : -bonus;
+        }
+    }
+
+    if (board->halfmove_clock > 16) {
+        int hmc = (board->halfmove_clock > 100) ? 100 : board->halfmove_clock;
+        int scale = 140 - (hmc - 16);
+        cp = (cp * scale) / 140;
+    }
+
+    const int eval_limit = MATE_SCORE - MAX_PLY - 1;
+    if (cp > eval_limit) cp = eval_limit;
+    else if (cp < -eval_limit) cp = -eval_limit;
+    return cp;
+}
+
 int shra_evaluate_board(const Board* board,
                         const int16_t* w_acc, const int16_t* b_acc,
                         const int32_t* w_psqt, const int32_t* b_psqt,
@@ -539,8 +650,9 @@ int shra_evaluate_board(const Board* board,
 
     const __m256i v_ones = _mm256_set1_epi16(1);
     const __m128i v_zero = _mm_setzero_si128();
-    const __m128i v_qa   = _mm_set1_epi32(SHRA_QA);
+    const __m128i v_qa255 = _mm_set1_epi32(255); // CReLU[0, 2.0]
 
+    // FC1: 64 dimensoes
     for (int k = 0; k < SHRA_FC1_DIM; k += 4) {
         const int8_t* w0 = &g_fc1_w[(k + 0) * (2 * SHRA_D)];
         const int8_t* w1 = &g_fc1_w[(k + 1) * (2 * SHRA_D)];
@@ -566,7 +678,7 @@ int shra_evaluate_board(const Board* board,
         __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
         sum4 = _mm_srai_epi32(_mm_add_epi32(sum4, _mm_load_si128((const __m128i*)&g_fc1_b[k])), 6);
 
-        __m128i c = _mm_min_epi32(_mm_max_epi32(sum4, v_zero), v_qa);
+        __m128i c = _mm_min_epi32(_mm_max_epi32(sum4, v_zero), v_qa255);
         __m128i packed = _mm_packs_epi32(c, c);
         _mm_storel_epi64((__m128i*)&a1[k], packed);
     }
@@ -581,21 +693,26 @@ int shra_evaluate_board(const Board* board,
 
     const __m256i va1_0 = _mm256_load_si256((const __m256i*)&a1[0]);
     const __m256i va1_1 = _mm256_load_si256((const __m256i*)&a1[16]);
+    const __m256i va1_2 = _mm256_load_si256((const __m256i*)&a1[32]);
+    const __m256i va1_3 = _mm256_load_si256((const __m256i*)&a1[48]);
 
+    // FC2: 32 dimensoes, entrada 64 dimensoes
     for (int k = 0; k < SHRA_FC2_DIM; k += 4) {
-        #define FC2_DOT(row, out_v) do { \
+        #define FC2_DOT_64(row, out_v) do { \
             const int16_t* rw = &fc2_w_b[(row) * SHRA_FC1_DIM]; \
             __m256i t0 = _mm256_madd_epi16(va1_0, _mm256_load_si256((const __m256i*)&rw[0])); \
             __m256i t1 = _mm256_madd_epi16(va1_1, _mm256_load_si256((const __m256i*)&rw[16])); \
-            (out_v) = _mm256_add_epi32(t0, t1); \
+            __m256i t2 = _mm256_madd_epi16(va1_2, _mm256_load_si256((const __m256i*)&rw[32])); \
+            __m256i t3 = _mm256_madd_epi16(va1_3, _mm256_load_si256((const __m256i*)&rw[48])); \
+            (out_v) = _mm256_add_epi32(_mm256_add_epi32(t0, t1), _mm256_add_epi32(t2, t3)); \
         } while (0)
 
         __m256i d0, d1, d2, d3;
-        FC2_DOT(k + 0, d0);
-        FC2_DOT(k + 1, d1);
-        FC2_DOT(k + 2, d2);
-        FC2_DOT(k + 3, d3);
-        #undef FC2_DOT
+        FC2_DOT_64(k + 0, d0);
+        FC2_DOT_64(k + 1, d1);
+        FC2_DOT_64(k + 2, d2);
+        FC2_DOT_64(k + 3, d3);
+        #undef FC2_DOT_64
 
         __m256i s01 = _mm256_hadd_epi32(d0, d1);
         __m256i s23 = _mm256_hadd_epi32(d2, d3);
@@ -603,17 +720,27 @@ int shra_evaluate_board(const Board* board,
         __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
         sum4 = _mm_srai_epi32(_mm_add_epi32(sum4, _mm_load_si128((const __m128i*)&fc2_b_b[k])), 6);
 
-        __m128i c = _mm_min_epi32(_mm_max_epi32(sum4, v_zero), v_qa);
+        __m128i c = _mm_min_epi32(_mm_max_epi32(sum4, v_zero), v_qa255);
         __m128i packed = _mm_packs_epi32(c, c);
         _mm_storel_epi64((__m128i*)&a2[k], packed);
     }
 
+    // FC3 (32) + Skip Connection de a1 (64)
     const int16_t* fc3_w_b = &g_fc3_w[bucket * SHRA_FC2_DIM];
     __m256i fc3_0 = _mm256_madd_epi16(_mm256_load_si256((const __m256i*)&a2[0]),
                                       _mm256_load_si256((const __m256i*)&fc3_w_b[0]));
     __m256i fc3_1 = _mm256_madd_epi16(_mm256_load_si256((const __m256i*)&a2[16]),
                                       _mm256_load_si256((const __m256i*)&fc3_w_b[16]));
-    int32_t net_out = hsum_epi32(_mm256_add_epi32(fc3_0, fc3_1)) + g_fc3_b[bucket];
+    __m256i sum_fc3 = _mm256_add_epi32(fc3_0, fc3_1);
+
+    const int16_t* skip_w_b = &g_fc_skip_w[bucket * SHRA_FC1_DIM];
+    __m256i sk_0 = _mm256_madd_epi16(va1_0, _mm256_load_si256((const __m256i*)&skip_w_b[0]));
+    __m256i sk_1 = _mm256_madd_epi16(va1_1, _mm256_load_si256((const __m256i*)&skip_w_b[16]));
+    __m256i sk_2 = _mm256_madd_epi16(va1_2, _mm256_load_si256((const __m256i*)&skip_w_b[32]));
+    __m256i sk_3 = _mm256_madd_epi16(va1_3, _mm256_load_si256((const __m256i*)&skip_w_b[48]));
+    __m256i sum_skip = _mm256_add_epi32(_mm256_add_epi32(sk_0, sk_1), _mm256_add_epi32(sk_2, sk_3));
+
+    int32_t net_out = hsum_epi32(_mm256_add_epi32(sum_fc3, sum_skip)) + g_fc3_b[bucket];
 
     int32_t psqt_out = (board->turn == WHITE)
                      ? ((w_psqt[bucket] - b_psqt[bucket]) / 2)
@@ -621,6 +748,7 @@ int shra_evaluate_board(const Board* board,
 
     int64_t total_q = (int64_t)psqt_out + (int64_t)net_out;
     int cp = (int)((total_q * (int64_t)SHRA_EVAL_SCALE) / 8192LL);
+    cp = adjust_endgame_and_hmc(board, cp);
 
     if (eval_cache) {
         eval_cache[c_idx].hash = cache_key;

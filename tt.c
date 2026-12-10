@@ -10,60 +10,98 @@ typedef struct {
     TT_Entry entry[4];
 } TT_Bucket;
 
-static TT_Bucket* transposition_table = NULL;
-static size_t g_tt_buckets = 0;
-static uint8_t g_tt_current_age = 0;
+static TTTable g_global_tt = {NULL, 0, 0};
 
-static inline size_t tt_index(U64 hash) {
-    return (size_t)(((uint64_t)(uint32_t)(hash >> 32) * (uint64_t)g_tt_buckets) >> 32);
+static inline size_t tt_index(const TTTable* t, U64 hash) {
+    return (size_t)(((uint64_t)(uint32_t)(hash >> 32) * (uint64_t)t->num_buckets) >> 32);
 }
 
-static inline uint64_t pack_tt_data(int32_t score, uint16_t move16, int depth, int flags, uint8_t age) {
+static inline uint64_t pack_tt_data(int32_t score, uint16_t move16, int depth, int flags, uint8_t age, bool tt_pv) {
     uint8_t d = (depth < 0) ? 0 : ((depth > 255) ? 255 : (uint8_t)depth);
     uint8_t fa = (uint8_t)((flags & 0x3) | ((age & 0x3F) << 2));
     return (uint64_t)(uint32_t)score
          | ((uint64_t)(move16 & 0x7FFFU) << 32)
+         | ((uint64_t)(tt_pv ? 1U : 0U) << 47)
          | ((uint64_t)d << 48)
          | ((uint64_t)fa << 56);
 }
 
-void init_tt(int size_mb) {
+static void tt_alloc_into(TTTable* t, int size_mb) {
     if (size_mb < 1) size_mb = 1;
     if (size_mb > 16384) size_mb = 16384;
 
-    if (transposition_table) _mm_free(transposition_table);
+    if (t->buckets) _mm_free(t->buckets);
 
     size_t bytes = (size_t)size_mb * 1024ULL * 1024ULL;
-    g_tt_buckets = bytes / sizeof(TT_Bucket);
+    t->num_buckets = bytes / sizeof(TT_Bucket);
+    if (t->num_buckets < 1) t->num_buckets = 1;
 
-    transposition_table = (TT_Bucket*)_mm_malloc(g_tt_buckets * sizeof(TT_Bucket), 64);
-    if (!transposition_table) {
+    t->buckets = _mm_malloc(t->num_buckets * sizeof(TT_Bucket), 64);
+    if (!t->buckets) {
         fprintf(stderr, "Failed to allocate transposition table (%d MB)\n", size_mb);
         exit(EXIT_FAILURE);
     }
-    g_tt_current_age = 0;
-    clear_tt();
+    t->current_age = 0;
+    tt_clear_table(t);
 }
 
-void clear_tt(void) {
-    if (transposition_table && g_tt_buckets > 0) {
-        memset(transposition_table, 0, g_tt_buckets * sizeof(TT_Bucket));
+TTTable* tt_get_global(void) {
+    return &g_global_tt;
+}
+
+TTTable* tt_create(int size_mb) {
+    TTTable* t = (TTTable*)malloc(sizeof(TTTable));
+    if (!t) {
+        fprintf(stderr, "Failed to allocate TTTable struct\n");
+        exit(EXIT_FAILURE);
+    }
+    t->buckets = NULL;
+    t->num_buckets = 0;
+    t->current_age = 0;
+    tt_alloc_into(t, size_mb);
+    return t;
+}
+
+void tt_destroy(TTTable* t) {
+    if (!t) return;
+    if (t->buckets) _mm_free(t->buckets);
+    free(t);
+}
+
+void tt_clear_table(TTTable* t) {
+    if (t && t->buckets && t->num_buckets > 0) {
+        memset(t->buckets, 0, t->num_buckets * sizeof(TT_Bucket));
     }
 }
 
+void tt_new_search_table(TTTable* t) {
+    if (t) {
+        t->current_age = (uint8_t)((t->current_age + 1) & 0x3F);
+    }
+}
+
+void init_tt(int size_mb) {
+    tt_alloc_into(&g_global_tt, size_mb);
+}
+
+void clear_tt(void) {
+    tt_clear_table(&g_global_tt);
+}
+
 void new_search_tt(void) {
-    g_tt_current_age = (uint8_t)((g_tt_current_age + 1) & 0x3F);
+    tt_new_search_table(&g_global_tt);
 }
 
 int get_hashfull(void) {
-    if (!transposition_table || g_tt_buckets == 0) return 0;
+    if (!g_global_tt.buckets || g_global_tt.num_buckets == 0) return 0;
+    const TT_Bucket* buckets = (const TT_Bucket*)g_global_tt.buckets;
     int count = 0;
-    int sample_size = (g_tt_buckets < 1000) ? (int)g_tt_buckets : 1000;
-    uint8_t cur_age = g_tt_current_age & 0x3F;
+    int sample_size = (g_global_tt.num_buckets < 1000) ? (int)g_global_tt.num_buckets : 1000;
+    uint8_t cur_age = g_global_tt.current_age & 0x3F;
     for (int i = 0; i < sample_size; ++i) {
         for (int j = 0; j < 4; ++j) {
-            uint64_t k = __atomic_load_n(&transposition_table[i].entry[j].key, __ATOMIC_RELAXED);
-            uint64_t d = __atomic_load_n(&transposition_table[i].entry[j].data, __ATOMIC_RELAXED);
+            uint64_t k = __atomic_load_n(&buckets[i].entry[j].key, __ATOMIC_RELAXED);
+            uint64_t d = __atomic_load_n(&buckets[i].entry[j].data, __ATOMIC_RELAXED);
             if (k != 0 || d != 0) {
                 uint8_t age = (uint8_t)((d >> 58) & 0x3F);
                 if (age == cur_age) count++;
@@ -73,24 +111,27 @@ int get_hashfull(void) {
     return (count * 1000) / (sample_size * 4);
 }
 
-bool probe_tt_full(U64 hash, int depth, int alpha, int beta, int ply,
-                   int* out_score, Move* out_tt_move,
-                   int* out_tt_depth, int* out_tt_flags, bool* out_cutoff) {
+bool tt_probe_table(const TTTable* t, U64 hash, int depth, int alpha, int beta, int ply,
+                    int* out_score, Move* out_tt_move,
+                    int* out_tt_depth, int* out_tt_flags, bool* out_tt_pv, bool* out_cutoff) {
     *out_tt_move = MOVE_NONE;
     *out_score = 0;
     *out_tt_depth = -1;
     *out_tt_flags = 0;
+    *out_tt_pv = false;
     *out_cutoff = false;
 
-    if (!transposition_table) return false;
+    if (!t || !t->buckets || t->num_buckets == 0) return false;
 
-    TT_Bucket* bucket = &transposition_table[tt_index(hash)];
+    const TT_Bucket* buckets = (const TT_Bucket*)t->buckets;
+    const TT_Bucket* bucket = &buckets[tt_index(t, hash)];
 
     for (int i = 0; i < 4; ++i) {
         uint64_t d = __atomic_load_n(&bucket->entry[i].data, __ATOMIC_RELAXED);
         uint64_t k = __atomic_load_n(&bucket->entry[i].key, __ATOMIC_RELAXED);
         if ((k ^ d) == hash) {
             uint16_t move16 = (uint16_t)((d >> 32) & 0x7FFFU);
+            bool pv_flag = ((d >> 47) & 1ULL) != 0ULL;
             int e_depth = (int)((d >> 48) & 0xFF);
             int e_flags = (int)((d >> 56) & 0x3);
             int score = (int)(int32_t)(uint32_t)(d & 0xFFFFFFFFULL);
@@ -101,6 +142,7 @@ bool probe_tt_full(U64 hash, int depth, int alpha, int beta, int ply,
             *out_tt_move = (Move)move16;
             *out_tt_depth = e_depth;
             *out_tt_flags = e_flags;
+            *out_tt_pv = pv_flag;
             *out_score = score;
 
             if (e_depth >= depth) {
@@ -120,15 +162,16 @@ bool probe_tt_full(U64 hash, int depth, int alpha, int beta, int ply,
     return false;
 }
 
-void store_tt(U64 hash, int depth, int flags, int score, Move best, int ply) {
-    if (!transposition_table) return;
+void tt_store_table(TTTable* t, U64 hash, int depth, int flags, int score, Move best, int ply, bool tt_pv) {
+    if (!t || !t->buckets || t->num_buckets == 0) return;
 
     if (score > MATE_SCORE - MAX_PLY) score += ply;
     if (score < -MATE_SCORE + MAX_PLY) score -= ply;
 
     uint16_t move16 = (uint16_t)(best & 0x7FFFU);
-    TT_Bucket* bucket = &transposition_table[tt_index(hash)];
-    uint8_t cur_age = g_tt_current_age & 0x3F;
+    TT_Bucket* buckets = (TT_Bucket*)t->buckets;
+    TT_Bucket* bucket = &buckets[tt_index(t, hash)];
+    uint8_t cur_age = t->current_age & 0x3F;
 
     int victim_idx = 0;
     int worst_value = 1000000;
@@ -145,11 +188,16 @@ void store_tt(U64 hash, int depth, int flags, int score, Move best, int ply) {
         if ((k ^ d) == hash) {
             int old_depth = (int)((d >> 48) & 0xFF);
             uint8_t old_age = (uint8_t)((d >> 58) & 0x3F);
+            bool old_pv = ((d >> 47) & 1ULL) != 0ULL;
+            bool merged_pv = tt_pv || old_pv;
             if (move16 == 0) {
                 move16 = (uint16_t)((d >> 32) & 0x7FFFU);
             }
-            if ((flags == TT_EXACT && old_depth <= depth + 3) || depth + 2 >= old_depth || old_age != cur_age) {
-                uint64_t new_data = pack_tt_data((int32_t)score, move16, depth, flags, cur_age);
+            if ((flags == TT_EXACT && old_depth <= depth + 3) ||
+                depth + 2 >= old_depth ||
+                old_age != cur_age ||
+                (merged_pv && !old_pv && old_depth <= depth + 2)) {
+                uint64_t new_data = pack_tt_data((int32_t)score, move16, depth, flags, cur_age, merged_pv);
                 __atomic_store_n(&bucket->entry[i].data, new_data, __ATOMIC_RELAXED);
                 __atomic_store_n(&bucket->entry[i].key, hash ^ new_data, __ATOMIC_RELAXED);
             }
@@ -166,7 +214,7 @@ void store_tt(U64 hash, int depth, int flags, int score, Move best, int ply) {
         }
     }
 
-    uint64_t new_data = pack_tt_data((int32_t)score, move16, depth, flags, cur_age);
+    uint64_t new_data = pack_tt_data((int32_t)score, move16, depth, flags, cur_age, tt_pv);
     __atomic_store_n(&bucket->entry[victim_idx].data, new_data, __ATOMIC_RELAXED);
     __atomic_store_n(&bucket->entry[victim_idx].key, hash ^ new_data, __ATOMIC_RELAXED);
 }

@@ -105,20 +105,22 @@ static uint64_t calculate_time_allocated(const Board* board, const SearchInfo* i
         moves_remaining = info->movestogo;
     } else {
         int current_move_num = board->ply_count / 2;
-        if (increment == 0) {
-            moves_remaining = 45 - (current_move_num / 3);
-            if (moves_remaining < 25) moves_remaining = 25;
+        if (increment <= 0) {
+            moves_remaining = 42 - (current_move_num / 3);
+            if (moves_remaining < 22) moves_remaining = 22;
         } else {
-            moves_remaining = 35 - (current_move_num / 4);
-            if (moves_remaining < 20) moves_remaining = 20;
+            moves_remaining = 30 - (current_move_num / 4);
+            if (moves_remaining < 18) moves_remaining = 18;
         }
     }
 
     double usable_time = (double)(time_left - overhead);
     double base_time = usable_time / (double)moves_remaining;
-    double time_for_move_ms = base_time + (increment * 0.75);
+    double inc_factor = (increment > 0) ? 0.75 : 0.0;
+    double time_for_move_ms = base_time + ((double)increment * inc_factor);
 
-    double max_ratio = (info->movestogo == 1) ? 0.55 : ((info->movestogo > 1) ? 0.35 : 0.20);
+    double max_ratio = (info->movestogo == 1) ? 0.55
+                     : ((info->movestogo > 1) ? 0.35 : ((increment > 0) ? 0.22 : 0.18));
     double max_time_ms = usable_time * max_ratio;
     if (time_for_move_ms > max_time_ms) time_for_move_ms = max_time_ms;
 
@@ -167,6 +169,47 @@ static void run_bench(int bench_depth) {
     fflush(stdout);
 }
 
+static void handle_datagen_cmd(const char* line) {
+    int games = 10000;
+    uint64_t nodes = 6000;
+    int threads = g_num_threads;
+    char out_path[512] = "phoenix_selfplay.txt";
+    char book_path[512] = "";
+
+    char buf[1024];
+    strncpy(buf, line, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    char* tok = strtok(buf, " \t");
+    while (tok != NULL) {
+        if (strcmp(tok, "games") == 0) {
+            char* val = strtok(NULL, " \t");
+            if (val) games = atoi(val);
+        } else if (strcmp(tok, "nodes") == 0) {
+            char* val = strtok(NULL, " \t");
+            if (val) nodes = (uint64_t)strtoull(val, NULL, 10);
+        } else if (strcmp(tok, "threads") == 0) {
+            char* val = strtok(NULL, " \t");
+            if (val) threads = atoi(val);
+        } else if (strcmp(tok, "out") == 0) {
+            char* val = strtok(NULL, " \t");
+            if (val) {
+                strncpy(out_path, val, sizeof(out_path) - 1);
+                out_path[sizeof(out_path) - 1] = '\0';
+            }
+        } else if (strcmp(tok, "book") == 0) {
+            char* val = strtok(NULL, " \t");
+            if (val) {
+                strncpy(book_path, val, sizeof(book_path) - 1);
+                book_path[sizeof(book_path) - 1] = '\0';
+            }
+        }
+        tok = strtok(NULL, " \t");
+    }
+
+    run_datagen(games, nodes, threads, out_path, book_path);
+}
+
 void uci_loop(void) {
     static char line[65536];
     Board board;
@@ -203,6 +246,13 @@ void uci_loop(void) {
                 sscanf(line + 6, "%d", &bd);
             }
             run_bench(bd);
+            reset_board(&board);
+            position_valid = true;
+        // comando pra gerar o dataset para selfplay
+        // ex.:    datagen games 100000 nodes 6000 threads 8 book 8moves_v3.fen out dataset.txt
+        // games=100000; nodes=6000; threads=8; book="8moves_v3.fen"; output="dataset.txt"
+        } else if (strcmp(line, "datagen") == 0 || strncmp(line, "datagen ", 8) == 0) {
+            handle_datagen_cmd(line);
             reset_board(&board);
             position_valid = true;
         } else if (strncmp(line, "setoption ", 10) == 0) {

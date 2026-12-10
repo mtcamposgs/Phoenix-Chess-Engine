@@ -9,7 +9,7 @@
 #include <time.h>
 #include <math.h>
 
-#define ENGINE_NAME "Phoenix 9"
+#define ENGINE_NAME "Phoenix 10"
 #define ENGINE_AUTHOR "Matheus Campos"
 #define MAX_PLY 128
 #define MAX_THREADS 32
@@ -18,7 +18,7 @@
 #define DEFAULT_TT_SIZE_MB 128
 #define DEFAULT_MOVE_OVERHEAD 30
 
-// SHRA v5 (Split-Stream Quantized INT16/UINT8/INT8)
+// SHRA v6
 #define SHRA_KING_BUCKETS 12
 #define SHRA_FEAT_PER_BUCKET 768
 #define SHRA_NUM_KING_FEATS (SHRA_KING_BUCKETS * SHRA_FEAT_PER_BUCKET)
@@ -29,13 +29,13 @@
 #define SHRA_SPATIAL_D (64 * SHRA_CHANNELS)
 #define SHRA_D (SHRA_GLOBAL_D + SHRA_SPATIAL_D)
 #define SHRA_PHASE_BUCKETS 8
-#define SHRA_FC1_DIM 32
+#define SHRA_FC1_DIM 64
 #define SHRA_FC2_DIM 32
 #define SHRA_QA 128
 #define SHRA_QW 64
 #define SHRA_EVAL_SCALE 410
 
-#define EVAL_CACHE_SIZE (1 << 17)
+#define EVAL_CACHE_SIZE (1 << 18)
 #define CORRHIST_SIZE (1 << 14)
 
 typedef unsigned long long U64;
@@ -138,12 +138,19 @@ typedef struct {
     int binc;
     int movestogo;
     int movetime;
+    bool is_datagen;
 } SearchInfo;
 
 typedef struct {
     U64 hash;
     int score;
 } ShraEvalCacheEntry;
+
+typedef struct {
+    void* buckets;
+    size_t num_buckets;
+    uint8_t current_age;
+} TTTable;
 
 extern int g_num_threads;
 extern int g_move_overhead;
@@ -206,6 +213,7 @@ void generate_moves(const Board* board, MoveList* list);
 void generate_tactical_moves(const Board* board, MoveList* list);
 bool is_square_attacked(const Board* board, int sq, int attacker_color);
 Move search_root(Board* board, SearchInfo* info);
+void run_datagen(int num_games, uint64_t nodes_per_move, int num_threads, const char* out_path, const char* book_path);
 
 int see(const Board* board, Move move);
 
@@ -230,10 +238,15 @@ int shra_evaluate_board(const Board* board,
 void init_tt(int size_mb);
 void clear_tt(void);
 void new_search_tt(void);
-bool probe_tt_full(U64 hash, int depth, int alpha, int beta, int ply,
-                   int* out_score, Move* out_tt_move,
-                   int* out_tt_depth, int* out_tt_flags, bool* out_cutoff);
-void store_tt(U64 hash, int depth, int flags, int score, Move best, int ply);
 int get_hashfull(void);
+TTTable* tt_get_global(void);
+TTTable* tt_create(int size_mb);
+void tt_destroy(TTTable* t);
+void tt_clear_table(TTTable* t);
+void tt_new_search_table(TTTable* t);
+bool tt_probe_table(const TTTable* t, U64 hash, int depth, int alpha, int beta, int ply,
+                    int* out_score, Move* out_tt_move,
+                    int* out_tt_depth, int* out_tt_flags, bool* out_tt_pv, bool* out_cutoff);
+void tt_store_table(TTTable* t, U64 hash, int depth, int flags, int score, Move best, int ply, bool tt_pv);
 
 #endif
