@@ -117,6 +117,6 @@ Phoenix Chess Engine is licensed under the **GNU General Public License v3.0**. 
 
 **Matheus Campos**  
 Engine: **Phoenix**  
-Latest version released: 9
+Latest version released: 10
 
 - Repository: [mtcamposgs/Phoenix-Chess-Engine](https://github.com/mtcamposgs/Phoenix-Chess-Engine)
